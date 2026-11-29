@@ -76,15 +76,19 @@ export function forceJump(d: Dino): void {
 export const SPEED_UP_EVERY_M = 100; // un palier tous les 100 m
 export const SPEED_UP_LAST_M = 1500; // après 1500 m, la vitesse ne bouge plus
 
-/** Réglage de l'accélération : `first` au 1er palier, puis `decay` de moins à chaque palier. */
+/**
+ * Réglage de l'accélération : `first` au 1er palier, puis `decay` de moins à chaque palier.
+ * `max` (facultatif) : la vitesse ne dépasse jamais `max` fois la vitesse de base.
+ */
 export interface SpeedUp {
   first: number;
   decay: number;
+  max?: number;
 }
 /** Solo : +20 %, puis +19 %, +18 %... (x3 à 700 m, puis ça continue jusqu'à 1500 m : x6,2). */
 export const SPEED_UP_SOLO: SpeedUp = { first: 0.2, decay: 0.01 };
-/** À deux : +10 % à chaque palier (la course s'arrête à 600 m : x1,77). */
-export const SPEED_UP_MULTI: SpeedUp = { first: 0.1, decay: 0 };
+/** À deux : +10 % à chaque palier, jamais plus de 3 fois la vitesse de base (x3 atteint vers 1200 m). */
+export const SPEED_UP_MULTI: SpeedUp = { first: 0.1, decay: 0, max: 3 };
 let speedUp = SPEED_UP_SOLO;
 
 /** Choisit l'accélération (le jeu l'appelle selon le mode : solo ou multi). */
@@ -103,7 +107,7 @@ export function speedMultiplierAt(meters: number, config: SpeedUp = speedUp): nu
   for (let k = 0; k < steps; k++) {
     factor *= 1 + Math.max(0, config.first - config.decay * k);
   }
-  return factor;
+  return Math.min(factor, config.max ?? Infinity);
 }
 
 /** Multiplicateur de vitesse de ce dino, selon la distance qu'il a parcourue. */

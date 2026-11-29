@@ -19,8 +19,8 @@
  * avancer et qui décide s'il touche (gel / saut) ou s'il est esquivé.
  * Chez le lanceur, une copie avance dans la moitié de l'autre, juste pour l'affichage.
  *
- * Fin de partie (match.ts) : premier à l'objectif (1000 M solo, 600 M à deux), ou le plus loin
- * quand le temps est écoulé (3:00 en solo, 2:30 à deux).
+ * Fin de partie (match.ts) : en solo, le temps écoulé (3:00 par défaut) ; à deux, le premier
+ * à l'objectif (600 M par défaut), sans limite de temps.
  * En salle, c'est l'hôte qui décide de la fin et l'envoie à tout le monde :
  * ainsi les deux joueurs voient exactement le même écran de fin.
  */
@@ -47,12 +47,13 @@ const DINO_SKINS = [dinoRouge, dinoBleu]; // index 0 = moitié du haut (ou solo)
 // Les sprites des obstacles (0 = tas de neige, 1 = bonhomme de neige)
 import tasNeigeUrl from './assets/obstacles/Tas_neige.png';
 import snowmanUrl from './assets/obstacles/Snowman.png';
+import bancUrl from './assets/obstacles/banc.png';
 import oiseauUrl from './assets/obstacles/Oiseau.png';
 import glaceUrl from './assets/pieges/glace.png';
 import bouleNeigeUrl from './assets/pieges/boule-neige.png';
 // Image de chaque piège qu'on peut lancer.
 const TRAP_SKINS: Record<TrapKind, string> = { freeze: glaceUrl, snowball: bouleNeigeUrl };
-const OBSTACLE_SKINS = [tasNeigeUrl, snowmanUrl, oiseauUrl]; // 2 = l'oiseau volant
+const OBSTACLE_SKINS = [tasNeigeUrl, snowmanUrl, oiseauUrl, bancUrl]; // 2 = l'oiseau volant, 3 = le banc
 import {
   createDino,
   DINO_HEIGHT,
@@ -67,6 +68,7 @@ import {
   SPEED_UP_MULTI,
   SPEED_UP_SOLO,
   moveHorizontal,
+  RUN_SPEED,
   slowDown,
   stepDino,
   type Dino,
@@ -86,10 +88,16 @@ import {
 } from './traps.ts';
 import {
   checkEnd,
+  clampGoal,
+  clampSoloTime,
   formatClock,
   maxDuration,
-  MAX_DURATION_MULTI_MS,
   MAX_DURATION_SOLO_MS,
+  MAX_SOLO_MS,
+  MAX_WIN_DISTANCE,
+  MIN_SOLO_MS,
+  MIN_WIN_DISTANCE,
+  SOLO_STEP_MS,
   toMeters,
   WIN_DISTANCE_MULTI,
   winDistance,
@@ -114,6 +122,9 @@ import ligne from './assets/fond/9-ligne.png';
 import observatoire from './assets/biomes/observatoire.png';
 import barriere from './assets/biomes/barriere.png';
 import buissons from './assets/biomes/buissons.png';
+import villageLoin from './assets/biomes/village-loin.png';
+import villageMur from './assets/biomes/village-mur.png';
+import vide from './assets/biomes/vide.png';
 import musique from './assets/sons/musique.mp3';
 
 // `speed` : vitesse de défilement du calque par rapport au dino.
@@ -125,8 +136,9 @@ import musique from './assets/sons/musique.mp3';
 // (voir drawMoon).
 //
 // Les BIOMES : les 3 couches du décor (loin, milieu, près) changent d'image au fil de la course.
-//   biome 1 : montagne     / grands sapins     / petits sapins
-//   biome 2 : observatoire / barrière en bois  / buissons
+//   biome 1 : montagne              / grands sapins            / petits sapins
+//   biome 2 : observatoire          / barrière en bois         / buissons
+//   biome 3 : maisons et statue     / mur en pierre et lampes  / (rien)
 // puis on recommence au biome 1. Une couche "biomes" donne une image par biome (dans cet ordre).
 interface BackgroundLayer {
   url?: string;
@@ -139,16 +151,16 @@ const BACKGROUND_LAYERS: BackgroundLayer[] = [
   { url: ciel, speed: 0 },
   { url: lune, speed: 0, moon: true },
   // Couche lointaine. `smooth: true` : très lente, déplacée au sous-pixel (voir drawSubPixel).
-  { biomes: [montagne, observatoire], speed: 0.1, smooth: true },
+  { biomes: [montagne, observatoire, villageLoin], speed: 0.1, smooth: true },
   { url: nuages, speed: 0.2 },
-  { biomes: [sapinsLoin, barriere], speed: 0.4 }, // couche du milieu
-  { biomes: [sapinsProches, buissons], speed: 0.6 }, // couche proche
+  { biomes: [sapinsLoin, barriere, villageMur], speed: 0.4 }, // couche du milieu
+  { biomes: [sapinsProches, buissons, vide], speed: 0.6 }, // couche proche
   { url: rochers, speed: 1 },
   { url: herbe, speed: 1 },
   { url: ligne, speed: 1 },
 ];
 // C'est la couche lointaine (la 1re couche à biomes) qui décide : ses images défilent l'une
-// après l'autre (montagne, observatoire, montagne...). Les couches du milieu et proche défilent
+// après l'autre (montagne, observatoire, village, montagne...), une image par biome. Les couches du milieu et proche défilent
 // en images entières : tant qu'un bout de montagne est encore à l'écran, les sapins restent ;
 // dès qu'elle est sortie à gauche, la barrière et les buissons arrivent par la droite (et
 // inversement). Voir drawBiomeLayer.
@@ -169,6 +181,16 @@ const DINO_SCREEN_X = 48; // position horizontale du dino dans sa moitié d'écr
 const SEND_EVERY_MS = 80; // envoi de mon état environ 12 fois par seconde
 const SOLO_ID = 'solo'; // identifiant du joueur quand on joue seul
 
+/* ---------- Le menu du jeu (écran titre) ---------- */
+// La console saute sa fiche (`menu: 'game'`) : c'est le jeu qui affiche son menu.
+type Screen = 'menu' | 'optionsSolo' | 'optionsMulti' | 'game';
+const MENU_ITEMS = ['solo', 'multi', 'optionsSolo', 'optionsMulti', 'scores', 'quit'] as const;
+type MenuItem = (typeof MENU_ITEMS)[number];
+const GOAL_DIGITS = 4; // la distance à deux s'écrit avec 4 chiffres au plus
+const GOAL_KEY = 'multiGoal'; // où la distance choisie est sauvegardée (ctx.storage)
+const SOLO_TIME_KEY = 'soloTime'; // où le temps solo choisi est sauvegardé (ctx.storage)
+const SAVED_NOTE_MS = 2000; // durée du message "réglage enregistré" dans le menu
+
 /* ---------- Messages échangés entre les joueurs ---------- */
 type DinoMsg =
   | { type: 'jump' } // envoyé tout de suite, pour que le saut se voie sans attendre
@@ -187,6 +209,8 @@ type DinoMsg =
       paused: boolean;
       thrown: number;
       dodged: number;
+      trapped: number; // pièges pris (touché par un piège de l'autre)
+      goal: number; // la distance à atteindre choisie par ce joueur (celle de l'hôte compte)
     }
   | { type: 'pause'; paused: boolean } // envoyé dès qu'on met en pause ou qu'on reprend
   | { type: 'throw'; kind: TrapKind } // je lance un piège sur l'autre joueur
@@ -208,8 +232,28 @@ const TEXTS = defineTexts({
     duration: (time: string) => `DURÉE ${time}`,
     meters: (m: number) => `${m} M`,
     thrown: (n: number) => `PIÈGES JETÉS : ${n}`,
+    trapped: (n: number) => `PIÈGES PRIS : ${n}`,
     dodged: (n: number) => `PIÈGES ESQUIVÉS : ${n}`,
     continue: 'A : CONTINUER',
+    menu: {
+      solo: 'SOLO',
+      multi: 'MULTIJOUEUR',
+      optionsSolo: 'OPTIONS SOLO',
+      optionsMulti: 'OPTIONS MULTI',
+      scores: 'RECORDS',
+      quit: 'QUITTER',
+    } as Record<MenuItem, string>,
+    menuHint: 'A : CHOISIR',
+    saved: (m: number) => `DISTANCE À DEUX : ${m} M`,
+    savedTime: (time: string) => `TEMPS EN SOLO : ${time}`,
+    optionsTitle: 'OPTIONS MULTI',
+    soloTitle: 'OPTIONS SOLO',
+    timeLabel: 'TEMPS DE JEU',
+    timeRange: (min: string, max: string) => `DE ${min} À ${max}`,
+    soloHints: ['HAUT / BAS : +/- 30 S', 'A : VALIDER', 'B : RETOUR'],
+    goalLabel: 'DISTANCE À DEUX',
+    goalRange: (min: number, max: number) => `DE ${min} À ${max} M`,
+    optionsHints: ['HAUT / BAS : CHIFFRE', 'A : SUIVANT, VALIDER', 'B : RETOUR'],
   },
   en: {
     distance: (m: number, goal: number | null) => (goal === null ? `${m} M` : `${m}/${goal} M`),
@@ -225,8 +269,28 @@ const TEXTS = defineTexts({
     duration: (time: string) => `TIME ${time}`,
     meters: (m: number) => `${m} M`,
     thrown: (n: number) => `TRAPS THROWN: ${n}`,
+    trapped: (n: number) => `TRAPS TAKEN: ${n}`,
     dodged: (n: number) => `TRAPS DODGED: ${n}`,
     continue: 'A: CONTINUE',
+    menu: {
+      solo: 'SOLO',
+      multi: 'MULTIPLAYER',
+      optionsSolo: 'SOLO OPTIONS',
+      optionsMulti: 'MULTI OPTIONS',
+      scores: 'RECORDS',
+      quit: 'QUIT',
+    } as Record<MenuItem, string>,
+    menuHint: 'A: SELECT',
+    saved: (m: number) => `2-PLAYER DISTANCE: ${m} M`,
+    savedTime: (time: string) => `SOLO TIME: ${time}`,
+    optionsTitle: 'MULTI OPTIONS',
+    soloTitle: 'SOLO OPTIONS',
+    timeLabel: 'GAME TIME',
+    timeRange: (min: string, max: string) => `FROM ${min} TO ${max}`,
+    soloHints: ['UP / DOWN: +/- 30 S', 'A: CONFIRM', 'B: BACK'],
+    goalLabel: '2-PLAYER DISTANCE',
+    goalRange: (min: number, max: number) => `FROM ${min} TO ${max} M`,
+    optionsHints: ['UP / DOWN: DIGIT', 'A: NEXT, CONFIRM', 'B: BACK'],
   },
 });
 
@@ -234,6 +298,8 @@ const TEXTS = defineTexts({
 interface TrapStats {
   thrown: number;
   dodged: number;
+  /** Pièges de l'autre qui m'ont touché. */
+  trapped: number;
 }
 
 /** Une moitié (ou la totalité) de l'écran, avec le dino qu'elle suit. */
@@ -288,15 +354,20 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
   }, []);
 
   /** Accélération tous les 100 m : +20 % puis de moins en moins en solo (jusqu'à 1500 m), +10 % à deux. */
-  /** Distance à atteindre pour gagner : 600 M à deux, aucune en solo (null). */
-  const goal = () => winDistance(ctx.multiplayer.room !== null);
-  /** Temps maximum : 3:00 en solo, 2:30 à deux. */
-  const timeLimit = () => maxDuration(ctx.multiplayer.room !== null);
+  /** Distance à atteindre pour gagner : celle choisie dans OPTIONS à deux (celle de l'hôte), aucune en solo (null). */
+  const goal = () => winDistance(ctx.multiplayer.room !== null, roomGoal());
+  /** Temps maximum : celui d'OPTIONS SOLO en solo (3:00 par défaut), aucun à deux (null). */
+  const timeLimit = () => maxDuration(ctx.multiplayer.room !== null, state.soloTime);
+  /** La distance de la salle : la mienne si je suis l'hôte, sinon celle que l'hôte m'a envoyée. */
+  function roomGoal(): number {
+    const iAmHost = playersRef.current.find((p) => p.isMe)?.isHost ?? true;
+    return iAmHost ? state.multiGoal : (state.hostGoal ?? state.multiGoal);
+  }
   const speedUpRate = () => (ctx.multiplayer.room ? SPEED_UP_MULTI : SPEED_UP_SOLO);
 
   const state = useRef({
     me: createDino(),
-    myStats: { thrown: 0, dodged: 0 } as TrapStats,
+    myStats: { thrown: 0, dodged: 0, trapped: 0 } as TrapStats,
     myDir: 0 as -1 | 0 | 1, // direction gauche/droite que j'appuie
     others: new Map<string, RemoteDino>(), // dinos des autres joueurs, par identifiant (voir remote.ts)
     otherStats: new Map<string, TrapStats>(),
@@ -314,7 +385,137 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
     incoming: [] as Projectile[], // projectiles lancés sur MOI (c'est moi qui décide s'ils touchent)
     outgoing: new Map<string, Projectile[]>(), // copies de mes projectiles chez l'autre (affichage)
     otherTraps: new Map<string, TrapKind | null>(), // le piège dans le cercle de l'autre
+    // Distance à deux : la mienne (OPTIONS, sauvegardée) et celle reçue de l'hôte.
+    multiGoal: WIN_DISTANCE_MULTI,
+    hostGoal: null as number | null,
+    soloTime: MAX_DURATION_SOLO_MS, // temps de jeu en solo (OPTIONS SOLO, sauvegardé)
   }).current;
+
+  /* ----- Le menu du jeu ----- */
+  // En salle (l'hôte a lancé) ou après « Rejouer » : pas de menu, on joue tout de suite.
+  const menu = useRef({
+    screen: (ctx.launch === 'menu' ? 'menu' : 'game') as Screen,
+    choice: 0, // ligne choisie dans le menu
+    digits: toDigits(WIN_DISTANCE_MULTI), // les 4 chiffres de l'écran OPTIONS
+    pos: 0, // le chiffre choisi
+    soloTime: MAX_DURATION_SOLO_MS, // le temps affiché dans l'écran OPTIONS SOLO
+    note: '', // le réglage qu'on vient d'enregistrer, affiché un moment dans le menu
+    savedNote: 0, // > 0 : on affiche `note` dans le menu (ms)
+    dino: createDino(), // le dino qui glisse derrière le menu
+  }).current;
+
+  // La distance à deux, sauvegardée sur cet appareil.
+  useEffect(() => {
+    let alive = true;
+    void ctx.storage.get<number>(GOAL_KEY).then((saved) => {
+      if (!alive || typeof saved !== 'number') return;
+      state.multiGoal = clampGoal(saved);
+    });
+    void ctx.storage.get<number>(SOLO_TIME_KEY).then((saved) => {
+      if (!alive || typeof saved !== 'number') return;
+      state.soloTime = clampSoloTime(saved);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [ctx, state]);
+
+  function openOptions() {
+    menu.digits = toDigits(state.multiGoal);
+    menu.pos = 0;
+    menu.screen = 'optionsMulti';
+  }
+
+  function openSoloOptions() {
+    menu.soloTime = state.soloTime;
+    menu.screen = 'optionsSolo';
+  }
+
+  /** Revient au menu en affichant un moment le réglage enregistré. */
+  function backWithNote(note: string) {
+    ctx.audio.play('select');
+    menu.screen = 'menu';
+    menu.note = note;
+    menu.savedNote = SAVED_NOTE_MS;
+  }
+
+  /** Valide le temps de l'écran OPTIONS SOLO et le sauvegarde. */
+  function saveSoloTime() {
+    state.soloTime = clampSoloTime(menu.soloTime);
+    void ctx.storage.set(SOLO_TIME_KEY, state.soloTime);
+    backWithNote(t.savedTime(formatClock(state.soloTime)));
+  }
+
+  /** Valide les chiffres de l'écran OPTIONS MULTI : on garde la distance (dans les bornes) et on la sauvegarde. */
+  function saveGoal() {
+    const meters = clampGoal(Number(menu.digits.join('')));
+    state.multiGoal = meters;
+    void ctx.storage.set(GOAL_KEY, meters);
+    backWithNote(t.saved(meters));
+  }
+
+  function chooseMenuItem(item: MenuItem) {
+    ctx.audio.play('select');
+    if (item === 'solo') menu.screen = 'game';
+    else if (item === 'multi') ctx.console.open('rooms');
+    else if (item === 'optionsSolo') openSoloOptions();
+    else if (item === 'optionsMulti') openOptions();
+    else if (item === 'scores') ctx.console.open('scores');
+    else ctx.lifecycle.exitToMenu();
+  }
+
+  /** Les boutons dans le menu. Renvoie false pendant la partie (le bouton sert au jeu). */
+  function menuButton(b: 'up' | 'down' | 'left' | 'right' | 'a' | 'b' | 'start'): boolean {
+    if (menu.screen === 'game') return false;
+    if (ctx.lifecycle.paused) return true;
+    if (menu.screen === 'menu') {
+      const n = MENU_ITEMS.length;
+      if (b === 'up') menu.choice = (menu.choice + n - 1) % n;
+      if (b === 'down') menu.choice = (menu.choice + 1) % n;
+      if (b === 'up' || b === 'down') ctx.audio.play('blip');
+      if (b === 'a' || b === 'start') chooseMenuItem(MENU_ITEMS[menu.choice]);
+    } else if (menu.screen === 'optionsSolo') {
+      // OPTIONS SOLO : haut / bas ajoutent ou enlèvent 30 secondes (de 3:00 à 5:00).
+      if (b === 'up') menu.soloTime = Math.min(MAX_SOLO_MS, menu.soloTime + SOLO_STEP_MS);
+      if (b === 'down') menu.soloTime = Math.max(MIN_SOLO_MS, menu.soloTime - SOLO_STEP_MS);
+      if (b === 'a' || b === 'start') {
+        saveSoloTime();
+        return true;
+      }
+      if (b === 'b') menu.screen = 'menu'; // retour sans rien changer
+      ctx.audio.play('blip');
+    } else {
+      // OPTIONS MULTI : comme la saisie d'un code de salle (haut / bas changent le chiffre, A passe au suivant).
+      if (b === 'up' || b === 'down') {
+        const delta = b === 'up' ? 1 : 9; // +1 ou -1, en revenant à 0 après 9 (et à 9 avant 0)
+        menu.digits[menu.pos] = (menu.digits[menu.pos] + delta) % 10;
+      }
+      if (b === 'left') menu.pos = Math.max(0, menu.pos - 1);
+      if (b === 'right') menu.pos = Math.min(GOAL_DIGITS - 1, menu.pos + 1);
+      if (b === 'a') {
+        if (menu.pos < GOAL_DIGITS - 1) menu.pos++;
+        else {
+          saveGoal();
+          return true;
+        }
+      }
+      if (b === 'start') {
+        saveGoal();
+        return true;
+      }
+      if (b === 'b') {
+        if (menu.pos > 0) menu.pos--;
+        else menu.screen = 'menu'; // retour sans rien changer
+      }
+      ctx.audio.play('blip');
+    }
+    return true;
+  }
+  useButton(ctx, 'up', { onPress: () => menuButton('up') });
+  useButton(ctx, 'down', { onPress: () => menuButton('down') });
+  useButton(ctx, 'left', { onPress: () => menuButton('left') });
+  useButton(ctx, 'right', { onPress: () => menuButton('right') });
+  useButton(ctx, 'start', { onPress: () => menuButton('start') });
 
   // La liste des joueurs, lue dans la boucle de jeu.
   const playersRef = useRef(players);
@@ -382,6 +583,7 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
   /* ----- Bouton A : saut, ou "continuer" sur l'écran de fin ----- */
   useButton(ctx, 'a', {
     onPress: () => {
+      if (menuButton('a')) return; // dans le menu
       if (ctx.lifecycle.paused) return; // rien pendant la pause
       if (state.result) {
         finish();
@@ -396,6 +598,7 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
   /* ----- Bouton B : lancer mon piège sur l'autre joueur (à deux seulement) ----- */
   useButton(ctx, 'b', {
     onPress: () => {
+      if (menuButton('b')) return; // dans le menu
       if (ctx.lifecycle.paused || state.result) return;
       if (!state.myTrap || state.trapSpin > 0 || !ctx.multiplayer.room) return;
       const kind = state.myTrap;
@@ -452,7 +655,8 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
         msg.dir,
       );
       state.otherTraps.set(from.id, msg.trap);
-      state.otherStats.set(from.id, { thrown: msg.thrown, dodged: msg.dodged });
+      if (from.isHost) state.hostGoal = clampGoal(msg.goal); // la distance de la salle
+      state.otherStats.set(from.id, { thrown: msg.thrown, dodged: msg.dodged, trapped: msg.trapped });
       setPaused(msg.paused);
     }
   });
@@ -504,7 +708,7 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
         id: p.id,
         dino,
         obstacles,
-        stats: p.isMe ? state.myStats : (state.otherStats.get(p.id) ?? { thrown: 0, dodged: 0 }),
+        stats: p.isMe ? state.myStats : (state.otherStats.get(p.id) ?? { thrown: 0, dodged: 0, trapped: 0 }),
         name: p.isMe ? t.you : p.nickname.toUpperCase(),
         color: PLAYER_COLORS[p.slot],
         isMe: p.isMe,
@@ -523,6 +727,12 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
   useGameLoop(
     ctx,
     (dt) => {
+      // Dans le menu : la partie n'a pas commencé, on dessine seulement le menu.
+      if (menu.screen !== 'game') {
+        const g = get2d();
+        if (g) drawMenu(g, ctx.lifecycle.paused ? 0 : dt);
+        return;
+      }
       const iAmPaused = ctx.lifecycle.paused;
       const inRoom = ctx.multiplayer.room !== null;
       // Accélération tous les 100 m : +20 % puis de moins en moins en solo (jusqu'à 1500 m), +10 % à deux.
@@ -567,6 +777,7 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
             // Les projectiles lancés sur moi : touché ou esquivé ?
             const trapRes = stepProjectiles(state.incoming, state.me, dt);
             for (const kind of trapRes.hits) {
+              state.myStats.trapped++;
               if (kind === 'freeze') {
                 freeze(state.me);
               } else {
@@ -615,7 +826,9 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
             dir: state.myDir,
             paused: iAmPaused,
             thrown: state.myStats.thrown,
+            trapped: state.myStats.trapped,
             dodged: state.myStats.dodged,
+            goal: state.multiGoal,
           });
         }
       }
@@ -629,6 +842,7 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
           id: l.id,
           distance: toMeters(l.dino.x + l.dino.offsetX),
           thrown: l.stats.thrown,
+          trapped: l.stats.trapped,
           dodged: l.stats.dodged,
         }));
         const result = checkEnd(racers, state.elapsed, goal(), timeLimit());
@@ -650,12 +864,10 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
         g.fillRect(0, laneH - 1, width, 2);
       }
 
-      // Temps restant, en haut au centre
-      if (!state.result) {
-        drawText(g, formatClock(timeLimit() - state.elapsed), width / 2, 6, {
-          color: PALETTE.snow,
-          align: 'center',
-        });
+      // Temps restant, en haut au centre (en solo seulement : à deux, il n'y a pas de limite de temps).
+      const limit = timeLimit();
+      if (!state.result && limit !== null) {
+        drawText(g, formatClock(limit - state.elapsed), width / 2, 6, { color: PALETTE.snow, align: 'center' });
       }
 
       if (state.result) drawEndScreen(g, state.result, lanes);
@@ -665,14 +877,15 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
 
   /**
    * Où en est ce joueur dans la partie, de 0 (départ) à 1 (fin).
-   * La partie finit à l'objectif (goal) OU quand le temps est écoulé (timeLimit) :
+   * La partie finit à l'objectif (goal, à deux) OU quand le temps est écoulé (timeLimit, en solo) :
    * on prend celle des deux qui est la plus avancée.
    */
   function laneProgress(lane: Lane): number {
     if (state.result) return 1; // partie finie : la lune est arrivée à gauche
     const target = goal();
     const byDistance = target === null ? 0 : toMeters(lane.dino.x + lane.dino.offsetX) / target;
-    const byTime = state.elapsed / timeLimit();
+    const limit = timeLimit();
+    const byTime = limit === null ? 0 : state.elapsed / limit;
     return Math.min(1, Math.max(byDistance, byTime));
   }
 
@@ -791,7 +1004,7 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
   }
 
   /** Dessine une moitié d'écran (fond, dino, textes). */
-  function drawLane(g: CanvasRenderingContext2D, lane: Lane, top: number, h: number) {
+  function drawLane(g: CanvasRenderingContext2D, lane: Lane, top: number, h: number, hud = true) {
     const groundY = top + Math.round(h * GROUND_LINE);
     const camX = lane.dino.x - DINO_SCREEN_X;
     // Caméra du décor lointain : elle suit le dino, mais sans dépasser BG_MAX_FACTOR fois
@@ -819,14 +1032,11 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
         // Le sol (vitesse 1) suit exactement le dino, sinon les obstacles glisseraient dessus.
         const cam = layer.speed >= 1 ? camX : bgCamX;
         if (layer.imgs.length > 1) {
-          if (far === null) {
-            const tileW = scaledImage(layer.imgs[0], h)?.width;
-            if (!tileW) continue;
-            far = { speed: layer.speed, tileW, count: layer.imgs.length };
-          }
           const tileW = scaledImage(layer.imgs[0], h)?.width;
           if (!tileW) continue;
           const strip: BiomeStrip = { speed: layer.speed, tileW };
+          if (far === null) far = { speed: layer.speed, tileW, count: layer.imgs.length, switchX: width };
+          else if (behind === null) far.switchX = switchPoint(far, strip, width); // réglé sur la couche du milieu
           drawBiomeLayer(g, layer.imgs, cam, strip, behind, far, top, h, layer.smooth);
           if (layer.speed > far.speed) behind = strip;
         } else drawLayer(g, layer.imgs[0], cam * layer.speed, top, h, layer.smooth);
@@ -861,6 +1071,11 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
     // Le dino
     drawDino(g, lane.dino, dinoImgs[lane.skin], Math.round(DINO_SCREEN_X + lane.dino.offsetX), groundY);
 
+    if (!hud) {
+      g.restore();
+      return;
+    }
+
     // Textes : nom du joueur (à sa couleur), distance, aide
     drawText(g, lane.name, 6, top + 6, { color: lane.color });
     drawText(g, t.distance(toMeters(lane.dino.x + lane.dino.offsetX), goal()), 6, top + 18);
@@ -884,6 +1099,128 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
     }
 
     g.restore();
+  }
+
+  /**
+   * Le menu (choix en haut, la piste qui défile en bas), ou un écran d'options (solo ou multi).
+   */
+  function drawMenu(g: CanvasRenderingContext2D, dt: number) {
+    // La piste du bas : le dino glisse tout seul, sans obstacle.
+    menu.dino.x += RUN_SPEED * 0.6 * dt;
+    if (menu.savedNote > 0) menu.savedNote -= dt;
+    const sceneTop = height / 2; // la piste prend la moitié du bas, comme une moitié d'écran à deux
+    g.fillStyle = PALETTE.night;
+    g.fillRect(0, 0, width, sceneTop);
+    drawLane(
+      g,
+      {
+        id: SOLO_ID,
+        dino: menu.dino,
+        obstacles: [],
+        stats: state.myStats,
+        name: '',
+        color: PLAYER_COLORS[0],
+        isMe: false,
+        paused: false,
+        skin: 0,
+        projectiles: [],
+        trap: null,
+        spinning: false,
+      },
+      sceneTop,
+      height - sceneTop,
+      false,
+    );
+    const center = width / 2;
+    if (menu.screen === 'menu') {
+      // Le titre et les choix en haut, sur le ciel de nuit.
+      drawText(g, 'DINO SKI', center, 6, { color: PALETTE.gold, align: 'center' });
+      MENU_ITEMS.forEach((item, i) => {
+        const selected = i === menu.choice;
+        const label = selected ? `> ${t.menu[item]} <` : t.menu[item];
+        drawText(g, label, center, 22 + i * 14, { color: selected ? PALETTE.gold : PALETTE.snow, align: 'center' });
+      });
+      // En bas de l'écran, sur la piste : l'aide, ou la distance qu'on vient d'enregistrer.
+      const note = menu.savedNote > 0 ? menu.note : t.menuHint;
+      drawPanelText(g, note, height - 12, menu.savedNote > 0 ? PALETTE.ice : PALETTE.gold);
+      return;
+    }
+
+    g.fillStyle = 'rgba(11, 30, 63, 0.88)';
+    g.fillRect(0, 0, width, height);
+    if (menu.screen === 'optionsSolo') {
+      // OPTIONS SOLO : le temps de jeu, dans une seule case.
+      drawText(g, t.soloTitle, center, 14, { color: PALETTE.gold, align: 'center' });
+      drawText(g, t.timeLabel, center, 50, { color: PALETTE.snow, align: 'center' });
+      const boxW = 64;
+      const boxX = Math.round(center - boxW / 2);
+      const boxY = 82;
+      g.fillStyle = 'rgba(242, 177, 52, 0.2)';
+      g.fillRect(boxX, boxY, boxW, 26);
+      g.strokeStyle = PALETTE.gold;
+      g.lineWidth = 2;
+      g.strokeRect(boxX + 0.5, boxY + 0.5, boxW - 1, 25);
+      drawText(g, formatClock(menu.soloTime), center, boxY + 5, { color: PALETTE.gold, size: 16, align: 'center' });
+      if (menu.soloTime < MAX_SOLO_MS) drawArrow(g, center, boxY - 8, -1);
+      if (menu.soloTime > MIN_SOLO_MS) drawArrow(g, center, boxY + 26 + 8, 1);
+      drawText(g, t.timeRange(formatClock(MIN_SOLO_MS), formatClock(MAX_SOLO_MS)), center, 132, {
+        color: PALETTE.ice,
+        align: 'center',
+      });
+      t.soloHints.forEach((hint, i) => {
+        drawText(g, hint, center, height - 44 + i * 12, { color: PALETTE.gold, align: 'center' });
+      });
+      return;
+    }
+    // OPTIONS MULTI : la distance à deux, chiffre par chiffre (comme le code d'une salle).
+    drawText(g, t.optionsTitle, center, 14, { color: PALETTE.gold, align: 'center' });
+    drawText(g, t.goalLabel, center, 50, { color: PALETTE.snow, align: 'center' });
+    const boxW = 22;
+    const gap = 6;
+    const totalW = GOAL_DIGITS * boxW + (GOAL_DIGITS - 1) * gap;
+    const left = Math.round(center - totalW / 2) - 8; // un peu à gauche, pour le "M"
+    const boxY = 82;
+    for (let i = 0; i < GOAL_DIGITS; i++) {
+      const x = left + i * (boxW + gap);
+      const selected = i === menu.pos;
+      g.fillStyle = selected ? 'rgba(242, 177, 52, 0.2)' : 'rgba(238, 246, 255, 0.08)';
+      g.fillRect(x, boxY, boxW, 26);
+      g.strokeStyle = selected ? PALETTE.gold : PALETTE.ice;
+      g.lineWidth = selected ? 2 : 1;
+      g.strokeRect(x + 0.5, boxY + 0.5, boxW - 1, 25);
+      drawText(g, String(menu.digits[i]), x + boxW / 2, boxY + 5, {
+        color: selected ? PALETTE.gold : PALETTE.snow,
+        size: 16,
+        align: 'center',
+      });
+      if (selected) {
+        drawArrow(g, x + boxW / 2, boxY - 8, -1);
+        drawArrow(g, x + boxW / 2, boxY + 26 + 8, 1);
+      }
+    }
+    drawText(g, 'M', left + totalW + 8, boxY + 5, { color: PALETTE.snow, size: 16 });
+    drawText(g, t.goalRange(MIN_WIN_DISTANCE, MAX_WIN_DISTANCE), center, 132, { color: PALETTE.ice, align: 'center' });
+    t.optionsHints.forEach((hint, i) => {
+      drawText(g, hint, center, height - 44 + i * 12, { color: PALETTE.gold, align: 'center' });
+    });
+  }
+
+  /** Un texte centré sur un bandeau sombre (lisible devant le décor). */
+  function drawPanelText(g: CanvasRenderingContext2D, text: string, y: number, color: string) {
+    g.fillStyle = 'rgba(11, 30, 63, 0.82)';
+    g.fillRect(0, y - 3, width, 14);
+    drawText(g, text, width / 2, y, { color, align: 'center' });
+  }
+
+  /** Petite flèche au-dessus (dir = -1, pointe en haut) ou au-dessous (dir = 1) du chiffre choisi. */
+  function drawArrow(g: CanvasRenderingContext2D, cx: number, cy: number, dir: -1 | 1) {
+    g.fillStyle = PALETTE.gold;
+    g.beginPath();
+    g.moveTo(cx, cy + dir * 3);
+    g.lineTo(cx - 4, cy - dir * 2);
+    g.lineTo(cx + 4, cy - dir * 2);
+    g.closePath();
+    g.fill();
   }
 
   /** L'écran de fin : raison, gagnant, durée, puis les chiffres de chaque joueur. */
@@ -916,13 +1253,15 @@ function DinoSki({ ctx }: GameProps<DinoMsg>) {
       drawText(g, name, 14, y, { color });
       drawText(g, t.meters(racer.distance), width - 14, y, { color: PALETTE.snow, align: 'right' });
       if (result.racers.length > 1) {
-        // À deux : pièges jetés + esquivés. En solo, on ne peut rien jeter : on n'affiche que les esquives.
+        // À deux : pièges jetés, esquivés et pris. En solo, il n'y a pas de pièges : on n'affiche que les esquives.
         drawText(g, t.thrown(racer.thrown), 22, y + 12, { color: PALETTE.ice });
         drawText(g, t.dodged(racer.dodged), 22, y + 22, { color: PALETTE.ice });
+        drawText(g, t.trapped(racer.trapped), 22, y + 32, { color: PALETTE.ice });
+        y += 48;
       } else {
         drawText(g, t.dodged(racer.dodged), 22, y + 12, { color: PALETTE.ice });
+        y += 44;
       }
-      y += 44;
     }
 
     drawText(g, t.continue, center, height - 18, { color: PALETTE.gold, align: 'center' });
@@ -961,14 +1300,18 @@ interface FarBiomes {
   speed: number;
   tileW: number;
   count: number;
+  /** Endroit de l'écran (x) où l'on regarde le fond pour choisir le biome des décors qui entrent. */
+  switchX: number;
 }
 
 /**
- * Biome de l'image lointaine n°k (k = 1, 2, 3... en partant de la droite de l'écran au départ) :
- * (k - 1) modulo le nombre de biomes. k <= 0 : les images déjà à l'écran au départ (biome 1).
+ * Biome de l'image lointaine n°k (k = 0 : celle à l'écran au départ, puis 1, 2, 3... vers la droite) :
+ * k modulo le nombre de biomes (montagne, observatoire, village, montagne...).
+ * k < 0 : les images à gauche du départ (biome 1). Chaque biome ne vient qu'une fois de suite :
+ * en solo, où le décor défile lentement, on voit ainsi les trois.
  */
 function farBiome(k: number, far: FarBiomes): number {
-  return k <= 0 ? 0 : (k - 1) % far.count;
+  return Math.max(0, k) % far.count;
 }
 
 /** Une couche à biomes : sa vitesse et la largeur de ses images (à l'écran). */
@@ -979,55 +1322,35 @@ interface BiomeStrip {
 
 /**
  * Biome de l'image n°k d'une couche (sauf la lointaine). Chaque image prend son biome au moment
- * où elle entre à l'écran par la droite : celui de l'image lointaine la plus à GAUCHE de l'écran
- * à cet instant. Ainsi, tant que la montagne est visible, les nouvelles images sont des sapins ;
- * dès qu'elle est sortie, c'est la barrière / les buissons (et inversement).
+ * où elle entre à l'écran par la droite : celui du fond (couche lointaine) au point `far.switchX`.
+ * Ainsi, quand un nouveau fond entre à droite, ses décors arrivent avec lui ; et quand l'ancien
+ * fond sort à gauche, ses derniers décors sortent avec lui (voir switchPoint).
  */
 function entryBiome(k: number, strip: BiomeStrip, screenW: number, far: FarBiomes): number {
   const enterCam = (k * strip.tileW - screenW) / strip.speed; // caméra quand elle entre à droite
-  // L'image lointaine la plus à gauche de l'écran à ce moment.
-  return farBiome(Math.floor((enterCam * far.speed) / far.tileW), far);
+  return farBiome(Math.floor((enterCam * far.speed + far.switchX) / far.tileW), far);
 }
 
 /**
- * L'image n°k de `strip` reste-t-elle, pendant tout son passage à l'écran, devant des images
- * du biome `biome` de la couche `behind` ? (On regarde sa position tous les 2 pixels.)
- * Ainsi les buissons ne dépassent jamais la barrière, et les petits sapins n'arrivent jamais
- * devant la barrière : ils attendent les grands sapins.
+ * Où regarder le fond pour choisir le biome des décors (couche `strip`) qui entrent.
+ * - Tout à droite : les décors arrivent pile avec le nouveau fond, mais les derniers anciens
+ *   décors sortent bien avant l'ancien fond (ils défilent plus vite que lui).
+ * - On décale donc un peu ce point vers la gauche, pour que l'écart soit le même à l'entrée
+ *   et à la sortie : les décors arrivent et repartent presque en même temps que leur fond.
  */
-function staysInFront(
-  k: number,
-  strip: BiomeStrip,
-  behind: BiomeStrip,
-  biome: number,
-  screenW: number,
-  far: FarBiomes,
-): boolean {
-  const enterCam = (k * strip.tileW - screenW) / strip.speed;
-  const exitCam = ((k + 1) * strip.tileW) / strip.speed;
-  const step = 2 / strip.speed;
-  for (let cam = enterCam; cam <= exitCam; cam += step) {
-    // Partie visible de l'image à ce moment...
-    const left = Math.max(0, k * strip.tileW - cam * strip.speed);
-    const right = Math.min(screenW, (k + 1) * strip.tileW - cam * strip.speed);
-    if (right <= left) continue;
-    // ... et les images de la couche de derrière qui s'y trouvent.
-    const scroll = cam * behind.speed;
-    const first = Math.floor((left + scroll) / behind.tileW);
-    const last = Math.floor((right - 1 + scroll) / behind.tileW);
-    for (let j = first; j <= last; j++) {
-      if (entryBiome(j, behind, screenW, far) !== biome) return false;
-    }
-  }
-  return true;
+function switchPoint(far: FarBiomes, strip: BiomeStrip, screenW: number): number {
+  // Temps (en "caméra") que met une image de décor pour traverser l'écran, vu à la vitesse du fond.
+  const crossing = (far.speed * (screenW + strip.tileW)) / strip.speed;
+  return Math.max(0, Math.min(screenW, (screenW + crossing) / 2));
 }
 
 /**
- * Dessine une couche à biomes, en images entières (jamais coupées).
+ * Dessine une couche à biomes.
  * - La couche lointaine : ses images l'une après l'autre (montagne, observatoire...).
- * - Les autres : chaque image prend son biome en entrant à l'écran (voir entryBiome).
- *   Une couche devant une autre ne montre une image que si celle de derrière a le même biome
- *   pendant tout son passage (voir staysInFront) ; sinon, la place reste vide.
+ * - La couche du milieu : chaque image prend son biome en entrant à l'écran (voir entryBiome).
+ * - La couche proche (devant `behind`) : devant chaque image de la couche du milieu, elle montre
+ *   le décor proche du même biome. Pas de buissons au-delà de la barrière, pas de petits
+ *   sapins devant la barrière, et jamais de trou pendant une transition.
  */
 function drawBiomeLayer(
   g: CanvasRenderingContext2D,
@@ -1056,16 +1379,33 @@ function drawBiomeLayer(
     });
     return;
   }
-  drawSubPixel(g, smooth, () => {
-    for (let k = Math.floor(scroll / tileW); k * tileW - scroll < screenW; k++) {
-      let biome = entryBiome(k, strip, screenW, far);
-      // Devant une autre couche : seulement si celle de derrière montre le même biome
-      // (pas de buissons au-delà de la barrière, pas de petits sapins devant la barrière).
-      if (biome >= 0 && behind && !staysInFront(k, strip, behind, biome, screenW, far)) {
-        biome = -1;
-      }
-      const tile = tiles[biome];
+  /**
+   * Dessine les images de cette couche entre left et right : chacune avec son biome d'entrée
+   * (biome = null), ou toutes avec le biome `biome`.
+   */
+  const drawTiles = (biome: number | null, left: number, right: number) => {
+    for (let k = Math.floor((scroll + left) / tileW); k * tileW - scroll < right; k++) {
+      const tile = tiles[biome ?? entryBiome(k, strip, screenW, far)];
       if (tile) g.drawImage(tile, k * tileW - scroll, top);
+    }
+  };
+  drawSubPixel(g, smooth, () => {
+    if (!behind) {
+      drawTiles(null, 0, screenW);
+      return;
+    }
+    // Devant la couche du milieu : devant chacune de ses images, le décor proche du même biome
+    // (petits sapins devant les grands sapins, buissons devant la barrière). Jamais de trou.
+    const behindScroll = Math.floor(cam * behind.speed);
+    for (let j = Math.floor(behindScroll / behind.tileW); j * behind.tileW - behindScroll < screenW; j++) {
+      const left = Math.max(0, j * behind.tileW - behindScroll);
+      const right = Math.min(screenW, (j + 1) * behind.tileW - behindScroll);
+      g.save();
+      g.beginPath();
+      g.rect(left, top, right - left, h);
+      g.clip();
+      drawTiles(entryBiome(j, behind, screenW, far), left, right);
+      g.restore();
     }
   });
 }
@@ -1144,18 +1484,26 @@ function loadImage(url: string): HTMLImageElement {
   return img;
 }
 
+/** 600 -> [0, 6, 0, 0] : les chiffres de l'écran OPTIONS. */
+function toDigits(meters: number): number[] {
+  return String(meters).padStart(GOAL_DIGITS, '0').slice(-GOAL_DIGITS).split('').map(Number);
+}
+
 export default defineGame<DinoMsg>({
   component: DinoSki,
   scoreOrder: 'desc',
+  // Le jeu a son propre menu (Solo, Multijoueur, Options...) : la console saute sa fiche.
+  menu: 'game',
+  theme: { accent: PALETTE.gold }, // couleur des écrans de salle et de scores de la console
   howToPlay: {
     fr: [
-      `A : sauter. Solo : va le plus loin en ${formatClock(MAX_DURATION_SOLO_MS)}.`,
-      `À deux : premier à ${WIN_DISTANCE_MULTI} M (${formatClock(MAX_DURATION_MULTI_MS)} max). B : lancer un piège.`,
+      `A : sauter. Solo : va le plus loin en ${formatClock(MAX_DURATION_SOLO_MS)} (réglable).`,
+      `À deux : premier à ${WIN_DISTANCE_MULTI} M (réglable dans Options multi). B : lancer un piège.`,
       'Piège toutes les 15 s. Bleu : paralyse. Neige : fait sauter.',
     ],
     en: [
-      `A: jump. Solo: go as far as you can in ${formatClock(MAX_DURATION_SOLO_MS)}.`,
-      `With two: first to ${WIN_DISTANCE_MULTI} M (${formatClock(MAX_DURATION_MULTI_MS)} max). B: throw a trap.`,
+      `A: jump. Solo: go as far as you can in ${formatClock(MAX_DURATION_SOLO_MS)} (adjustable).`,
+      `With two: first to ${WIN_DISTANCE_MULTI} M (set it in Multi options). B: throw a trap.`,
       'Trap every 15 s. Blue: freezes. Snowball: makes you jump.',
     ],
   },
